@@ -1,32 +1,63 @@
 name: Site Build and Deploy
+permissions:
+  contents: read
 on:
   push:
     branches:
       - master
   pull_request:
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true # Fetch Hugo themes (true OR recursive)
           fetch-depth: 0 # Fetch all history for .GitInfo and .Lastmod
       - name: Setup Hugo
-        uses: peaceiris/actions-hugo@v3
+        uses: peaceiris/actions-hugo@d1c81a15d4e6dca7086a17b9c2565cb70fd576bf # v3.3.0
         with:
-          hugo-version: latest
+          hugo-version: 0.170.1
           # extended: true
       - name: Build
         run: hugo --minify
         env:
           HUGO_PARAMS_UMAMI_ID: ${{ vars.UMAMI_WEBSITE_ID }}
           HUGO_PARAMS_UMAMI_SRC: ${{ vars.UMAMI_SCRIPT_SRC }}
-      - name: Deploy
-        if: ${{ github.ref == 'refs/heads/master' }}
-        run: hugo deploy --invalidateCDN
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      - name: Upload site
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: public
+          path: public
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    # The IAM role trusts only this repo's `Production` environment (GitHub OIDC).
+    environment:
+      name: Production
+      url: https://yolkomatic.com
+    permissions:
+      id-token: write
+      contents: read
+    concurrency: Production
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: public
+          path: public
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      # `hugo deploy` needs Hugo's `withdeploy` build, which actions-hugo can't install.
+      - name: Sync to S3
+        run: aws s3 sync public s3://${{ vars.S3_BUCKET }} --delete
+      - name: Invalidate CloudFront
+        run: >
+          aws cloudfront create-invalidation
+          --distribution-id ${{ vars.CF_DISTRIBUTION_ID }} --paths "/*"
